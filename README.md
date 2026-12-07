@@ -4,6 +4,12 @@ This project uses Quarkus, the Supersonic Subatomic Java Framework.
 
 If you want to learn more about Quarkus, please visit its website: <https://quarkus.io/>.
 
+## Automation: Ready4AI
+
+Label an open issue with **Ready4AI** and a GitHub Actions agent implements it,
+pushes a branch and opens a pull request. See [.github/READY4AI.md](.github/READY4AI.md)
+for setup (one `OPENCODE_API_KEY` secret) and the label lifecycle.
+
 ## Running the application in dev mode
 
 You can run your application in dev mode that enables live coding using:

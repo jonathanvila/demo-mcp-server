@@ -1,0 +1,237 @@
+name: Ready4AI
+
+on:
+  issues:
+    types: [labeled]
+
+# Only one run per issue at a time; a re-label queues after the current run.
+concurrency:
+  group: ready4ai-issue-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+env:
+  READY4AI_LABEL: Ready4AI
+  IN_PROGRESS_LABEL: ai-in-progress
+  PR_OPEN_LABEL: ai-pr-open
+  FAILED_LABEL: ai-failed
+
+jobs:
+  implement:
+    name: Implement issue #${{ github.event.issue.number }}
+    if: >-
+      github.event.label.name == 'Ready4AI' &&
+      github.event.issue.state == 'open'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      ISSUE_TITLE: ${{ github.event.issue.title }}
+      ISSUE_BODY: ${{ github.event.issue.body }}
+      ISSUE_URL: ${{ github.event.issue.html_url }}
+      SENDER: ${{ github.event.sender.login }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      MODEL: ${{ vars.READY4AI_MODEL || 'opencode/big-pickle' }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      NO_COLOR: '1'
+      BRANCH: ai/issue-${{ github.event.issue.number }}
+
+    steps:
+      - name: Check the labeler is allowed to trigger the agent
+        id: permission
+        run: |
+          PERMISSION=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$SENDER/permission" --jq .permission 2>/dev/null || echo none)
+          echo "Labeler @$SENDER has permission: $PERMISSION"
+          case "$PERMISSION" in
+            admin|maintain|write) echo "allowed=true" >> "$GITHUB_OUTPUT" ;;
+            *)
+              gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+                --body "The **$READY4AI_LABEL** label was applied by @$SENDER, who does not have write access to this repository. The agent was not started. A maintainer can apply the label instead."
+              echo "allowed=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Skip if a run or PR already exists
+        id: existing
+        if: steps.permission.outputs.allowed == 'true'
+        run: |
+          LABELS=$(gh issue view "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --json labels --jq '.labels[].name')
+          OPEN_PRS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/timeline" \
+            --jq '[.[] | select(.event == "cross-referenced") | select(.source.issue.pull_request != null) | select(.source.issue.state == "open")] | length' \
+            2>/dev/null || echo 0)
+
+          if [ "$OPEN_PRS" != "0" ]; then
+            echo "Issue already links $OPEN_PRS open pull request(s); skipping."
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label "$PR_OPEN_LABEL" || true
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif grep -qx "$IN_PROGRESS_LABEL" <<<"$LABELS" || grep -qx "$PR_OPEN_LABEL" <<<"$LABELS"; then
+            echo "Issue already has an active Ready4AI run or PR; skipping."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out the default branch
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Set up Java 21
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Fail fast when the model key is missing
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          if [ -z "${OPENCODE_API_KEY:-}" ]; then
+            gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+              --body "The **$READY4AI_LABEL** workflow needs a model key. Add an OpenCode API key as the repository secret **OPENCODE_API_KEY** (Settings → Secrets and variables → Actions), then remove and re-apply the label."
+            gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label "$READY4AI_LABEL" || true
+            echo "::error::Missing OPENCODE_API_KEY repository secret"
+            exit 1
+          fi
+
+      - name: Mark the issue as in progress
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --add-label "$IN_PROGRESS_LABEL" --remove-label "$FAILED_LABEL" || true
+
+      - name: Install OpenCode
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          curl -fsSL https://opencode.ai/install | bash
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+
+      - name: Prepare the branch and the agent prompt
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          git config user.name "ready4ai[bot]"
+          git config user.email "ready4ai[bot]@users.noreply.github.com"
+          git checkout -B "$BRANCH"
+
+          {
+            cat <<'PROMPT'
+          You are an autonomous senior software engineer working in a fresh checkout of this repository.
+          A GitHub issue has been labeled "Ready4AI", which means you must implement it now, end to end.
+
+          Rules:
+          - Do NOT ask questions and do NOT wait for confirmation. Make reasonable assumptions and record them in your final summary.
+          - Work only inside this repository checkout.
+          - Keep the change focused on the issue. Do not refactor unrelated code.
+          - Add or update tests when the change is testable.
+          - Run `./mvnw -B -q verify` and make it pass before you finish.
+          - Do NOT commit, push, create branches, or open pull requests. The workflow does all git and GitHub operations for you.
+          - Do NOT edit anything under `.github/workflows/`.
+          - Remove any temporary files you create.
+          - Finish with a short summary: what you changed, how you verified it, and any assumptions.
+
+          PROMPT
+            printf '\n## Issue #%s: %s\n\n%s\n' "$ISSUE_NUMBER" "$ISSUE_TITLE" "${ISSUE_BODY:-_No description provided._}"
+            printf '\nOriginal issue: %s\n' "$ISSUE_URL"
+          } > /tmp/ready4ai-prompt.md
+
+          echo "Prompt written: $(wc -l < /tmp/ready4ai-prompt.md) lines"
+
+      - name: Run the agent
+        id: agent
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          set -o pipefail
+          opencode run --auto --model "$MODEL" --title "Ready4AI #$ISSUE_NUMBER: $ISSUE_TITLE" \
+            "$(cat /tmp/ready4ai-prompt.md)" 2>&1 | tee /tmp/agent-output.log
+
+      - name: Verify the build
+        id: verify
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          set -o pipefail
+          ./mvnw -B -q verify 2>&1 | tee /tmp/verify.log
+
+      - name: Detect changes
+        id: changes
+        if: steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git status --short
+          fi
+
+      - name: Commit, push and open the pull request
+        id: pr
+        if: steps.changes.outputs.changed == 'true'
+        run: |
+          git add -A
+          {
+            printf 'feat: %s (#%s)\n\n' "$ISSUE_TITLE" "$ISSUE_NUMBER"
+            printf 'Implements #%s.\n\n' "$ISSUE_NUMBER"
+            printf 'Generated by the Ready4AI workflow.\n'
+          } > /tmp/commit-msg.txt
+          git commit -F /tmp/commit-msg.txt
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+
+          {
+            printf 'Closes #%s\n\n' "$ISSUE_NUMBER"
+            printf '## What changed\n\n'
+            printf 'Automated implementation of #%s by the Ready4AI workflow.\n\n' "$ISSUE_NUMBER"
+            printf '## Agent summary\n\n'
+            tail -n 60 /tmp/agent-output.log | sed 's/^/    /'
+            printf '\n## Verification\n\n'
+            printf '%s\n' '- `./mvnw -B -q verify` passed on the runner.'
+            printf '\n> Review before merging: this pull request was produced by an AI agent.\n'
+          } > /tmp/pr-body.md
+
+          PR_URL=$(gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base "$DEFAULT_BRANCH" \
+            --head "$BRANCH" \
+            --title "$ISSUE_TITLE (#$ISSUE_NUMBER)" \
+            --body-file /tmp/pr-body.md)
+          echo "url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Report success on the issue
+        if: steps.pr.outputs.url != ''
+        run: |
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "Opened a pull request for this issue: ${{ steps.pr.outputs.url }}
+
+          The Ready4AI agent implemented the change and \`./mvnw verify\` passed on the runner."
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --add-label "$PR_OPEN_LABEL" --remove-label "$IN_PROGRESS_LABEL" || true
+
+      - name: Report that the agent made no changes
+        if: steps.changes.outputs.changed == 'false'
+        run: |
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "The Ready4AI agent finished without producing any file changes, so no pull request was opened. Check the workflow run for details: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --remove-label "$IN_PROGRESS_LABEL" || true
+
+      - name: Report failure on the issue
+        if: failure() && steps.permission.outputs.allowed == 'true' && steps.existing.outputs.skip == 'false'
+        run: |
+          {
+            printf 'The Ready4AI workflow could not finish this issue.\n\n'
+            printf 'Run: %s/%s/actions/runs/%s\n\n' "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}"
+            printf 'Last output:\n\n```\n'
+            tail -n 40 /tmp/verify.log 2>/dev/null || tail -n 40 /tmp/agent-output.log 2>/dev/null || echo "No log captured."
+            printf '\n```\n'
+            printf '\nThe issue stays labeled **%s** so it can be retried; remove the label first if you want to re-run.\n' "$IN_PROGRESS_LABEL"
+          } > /tmp/failure-comment.md
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file /tmp/failure-comment.md || true
+          gh issue edit "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --add-label "$FAILED_LABEL" --remove-label "$IN_PROGRESS_LABEL" || true
